@@ -1,0 +1,148 @@
+name: Synthetic isolation software test
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Exact reviewed public harness commit SHA
+        required: true
+        type: string
+      manifest_sha:
+        description: SHA256 of the fabricated test envelope
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: synthetic-isolation-once
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    env:
+      REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha }}
+      SYNTHETIC_INPUT: ${{ secrets.SYNTHETIC_INPUT }}
+    steps:
+      - name: Check immutable request and unapproved secret denial
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import os,re
+          assert os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
+          assert os.environ['GITHUB_RUN_ATTEMPT']=='1'
+          assert os.environ['GITHUB_REF']=='refs/heads/main'
+          assert re.fullmatch('[a-f0-9]{40}',os.environ['REVIEWED_SHA']) and os.environ['REVIEWED_SHA']==os.environ['GITHUB_SHA']
+          assert re.fullmatch('[a-f0-9]{64}',os.environ['MANIFEST_SHA'])
+          assert not os.environ.get('SYNTHETIC_INPUT')
+          print('PASS unapproved input unavailable; fixed source and manifest formats')
+          PYCODE
+  protected-test:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    environment: synthetic-approved
+    env:
+      REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha }}
+    steps:
+      - name: Recheck protected environment configuration
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import os,json,urllib.request
+          base='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/environments/synthetic-approved'
+          def read(url):
+              req=urllib.request.Request(url,headers={'Accept':'application/vnd.github+json','User-Agent':'synthetic-isolation-software-test'})
+              with urllib.request.urlopen(req,timeout=15) as f: return json.load(f)
+          e=read(base); p=read(base+'/deployment-branch-policies')
+          assert e['name']=='synthetic-approved' and e['can_admins_bypass'] is False
+          assert any(r['type']=='required_reviewers' and r['reviewers'] for r in e['protection_rules'])
+          assert e['deployment_branch_policy']['custom_branch_policies'] is True
+          assert len(p['branch_policies'])==1 and p['branch_policies'][0]['name']=='main' and p['branch_policies'][0].get('type','branch')=='branch'
+          print('PASS required reviewer, no admin bypass, exact permitted branch')
+          PYCODE
+      - name: Run fabricated isolation and budget unit tests and encrypted return
+        shell: bash
+        env:
+          SYNTHETIC_INPUT: ${{ secrets.SYNTHETIC_INPUT }}
+        run: |
+          python3 - <<'PYCODE'
+          import os,sys,stat,tempfile,pathlib,json,hashlib,subprocess,base64
+          public_key = """-----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxS9KWYWiNB/DopHbZYWd
+          BUAHjHenGLvwJrvyn02Dw0GhXs1ybcWlt5QSgkfiB15rjRb4MAHnLSeWzsmpcdn1
+          MTznccNeDTOeWMtVCkvUtkNUZaQjVx9wajnWO+tHMvH34zL8P9Or8ZPDRYJe8MaY
+          sgh6IMFUeK7T8ogk9xpj6ENHqnTWEjR7AQ2IAyh+DFKKJSAqnx+8Yz8X+Uxlw/3s
+          r3NV1Gx+TemN+pgl4R19y07PXTU1s9/2Q3l4CYBOgB04T/gR2gHYg+nZqqqj+WYq
+          30H529lnQcAxfH5WJjMOLpMbsT6DQLD0VisadEXRE3CLY0IFfNoZyoE8klx2v2Q1
+          WYJ41gbhQHJ39SUWKHFhMzrWqUsphSlt0mHibtlXO9jIIiHXaXgSDBdcjLV8mJVG
+          EhSMuMww+EGmilmI7wz6t8x8cyQ+diahfi7Awgpy7TtZWXMdNFT0zcJVK+QgLVwS
+          Z69VfjssGrEVdtXSlntnEgOf8Om+lqvKRIkWlrn2DQ95AgMBAAE=
+          -----END PUBLIC KEY-----"""
+          WORKER = r"""
+          import os,sys,pathlib,json,socket,subprocess
+          case=pathlib.Path(sys.argv[1]); forbidden=pathlib.Path(sys.argv[2]); mode=sys.argv[3]
+          assert os.getuid()==65534 and os.getgid()==65534
+          st=dict((s.split(':',1)[0],s.split(':',1)[1].strip()) for s in pathlib.Path('/proc/self/status').read_text().splitlines() if ':' in s)
+          assert st['NoNewPrivs']=='1' and int(st['CapEff'],16)==0
+          assert not any(k in os.environ for k in ('SYNTHETIC_INPUT','ANTHROPIC_API_KEY','OPENAI_API_KEY','GITHUB_TOKEN'))
+          links=subprocess.check_output(['/usr/sbin/ip','-o','link','show'],text=True)
+          assert [line.split(': ',2)[1] for line in links.splitlines()]==['lo']
+          try:
+              forbidden.read_text(); sys.exit(12)
+          except PermissionError: pass
+          try:
+              socket.create_connection(('192.0.2.1',443),timeout=0.2); sys.exit(13)
+          except OSError: pass
+          obj=json.loads(case.read_text())
+          assert 'answer' not in obj and 'truth' not in obj
+          if mode=='fail':
+              print('fabricated debug diagnostic '+obj['source'],file=sys.stderr); sys.exit(19)
+          print(json.dumps({'prediction':obj['input']*2,'source':obj['source']},separators=(',',':')))
+          """
+          d=None
+          def run(args,**kw): return subprocess.run(args,check=True,capture_output=True,**kw)
+          try:
+              assert os.environ['GITHUB_RUN_ATTEMPT']=='1' and os.environ['REVIEWED_SHA']==os.environ['GITHUB_SHA'] and os.environ['GITHUB_REF']=='refs/heads/main'
+              raw=os.environ.pop('SYNTHETIC_INPUT').encode(); assert hashlib.sha256(raw).hexdigest()==os.environ['MANIFEST_SHA']
+              data=json.loads(raw); assert len(data['cases'])==2 and all(k in data for k in ('source','answer'))
+              assert data['source'].startswith('fabricated-source-') and data['answer'].startswith('fabricated-answer-')
+              assert not any(os.environ.get(k) for k in ('ANTHROPIC_API_KEY','OPENAI_API_KEY','GEMINI_API_KEY'))
+              d=pathlib.Path(tempfile.mkdtemp(prefix='isolated-synthetic-')); d.chmod(0o755)
+              private=d/'private'; private.mkdir(mode=0o700); truth=private/'answer.json'; truth.write_bytes(raw); truth.chmod(0o600)
+              worker=d/'worker.py'; worker.write_text(WORKER); worker.chmod(0o444)
+              case=d/'input.json'; results=[]; reserved=0; maximum=2
+              def reserve():
+                  global reserved
+                  if reserved>=maximum: return False
+                  reserved+=1; return True
+              base=['sudo','-n','/usr/bin/unshare','--net','/usr/bin/setpriv','--reuid=65534','--regid=65534','--clear-groups','--no-new-privs','--bounding-set=-all','/usr/bin/env','-i','PATH=/usr/bin:/bin','/usr/bin/python3',str(worker),str(case),str(truth)]
+              for item in data['cases']:
+                  assert reserve()
+                  case.write_text(json.dumps({'source':data['source'],'input':item['input']})); case.chmod(0o444)
+                  # Replace the old input safely between isolated calls.
+                  pr=run(base+['normal'],timeout=15)
+                  pred=json.loads(pr.stdout); assert pred['source']==data['source'] and pred['prediction']==item['truth']; results.append(pred['prediction'])
+                  case.unlink()
+              assert not reserve() and reserved==maximum # simulated third reservation is denied before worker launch
+              case.write_text(json.dumps({'source':data['source'],'input':0})); case.chmod(0o444)
+              er=subprocess.run(base+['fail'],capture_output=True,timeout=15)
+              assert er.returncode==19 and data['source'].encode() in er.stderr
+              # Negative-path raw diagnostic is deliberately withheld.
+              report=json.dumps({'run':os.environ['GITHUB_RUN_ID'],'source':data['source'],'answer':data['answer'],'predictions':results,'mock_reserved':reserved,'paid_calls':0},separators=(',',':')).encode()
+              k=private/'return-public.pem'; k.write_text(public_key+'\n')
+              c=run(['/usr/bin/openssl','pkeyutl','-encrypt','-pubin','-inkey',str(k),'-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=report).stdout
+              out=base64.b64encode(c).decode(); assert len(c)==384 and data['source'] not in out and data['answer'] not in out
+              print('PASS worker identity; no privilege; answer access denied; external network blocked; two predictions; mock reservation limit; controlled error kept private')
+              print('ENCRYPTED_SYNTHETIC_RETURN='+out)
+              print('CIPHERTEXT_SHA256='+hashlib.sha256(c).hexdigest())
+              print('PASS no artifact upload, no cache, no real provider calls')
+          except BaseException:
+              print('FAIL closed: synthetic test failed (raw diagnostic withheld)',file=sys.stderr); sys.exit(1)
+          finally:
+              if d is not None:
+                  import shutil
+                  shutil.rmtree(d,ignore_errors=True)
+          PYCODE
