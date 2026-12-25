@@ -1,0 +1,164 @@
+name: Synthetic Chromium compatibility
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Exact reviewed public harness commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: synthetic-isolation-once
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    env:
+      REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+      SYNTHETIC_INPUT: ${{ secrets.SYNTHETIC_INPUT }}
+    steps:
+      - name: Check exact manual request and unapproved input denial
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os,re
+          assert os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
+          assert os.environ['GITHUB_RUN_ATTEMPT']=='1'
+          assert os.environ['GITHUB_REF']=='refs/heads/main'
+          assert re.fullmatch('[a-f0-9]{40}',os.environ['REVIEWED_SHA']) and os.environ['REVIEWED_SHA']==os.environ['GITHUB_SHA']
+          assert not os.environ.get('SYNTHETIC_INPUT')
+          print('PASS manual exact commit; no protected input before review')
+          PY
+  compatibility:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    environment: synthetic-approved
+    env:
+      REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+    steps:
+      - name: Recheck approval and exact platform
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,platform
+          assert os.environ['GITHUB_RUN_ATTEMPT']=='1' and os.environ['REVIEWED_SHA']==os.environ['GITHUB_SHA'] and os.environ['GITHUB_REF']=='refs/heads/main'
+          assert platform.machine()=='x86_64'
+          release=dict(line.strip().split('=',1) for line in open('/etc/os-release') if '=' in line)
+          assert release['ID']=='ubuntu' and release['VERSION_ID'].strip('"')=='22.04'
+          base='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/environments/synthetic-approved'
+          def fetch(url):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/vnd.github+json','User-Agent':'synthetic-compatibility-test'}),timeout=15) as r: return json.load(r)
+          e=fetch(base); p=fetch(base+'/deployment-branch-policies')
+          assert e['can_admins_bypass'] is False and any(r['type']=='required_reviewers' and r['reviewers'] for r in e['protection_rules'])
+          assert e['deployment_branch_policy']['custom_branch_policies'] is True and len(p['branch_policies'])==1 and p['branch_policies'][0]['name']=='main' and p['branch_policies'][0].get('type','branch')=='branch'
+          print('PASS Ubuntu 22.04 x64 and unchanged required-reviewer gate')
+          PY
+      - name: Install pinned public dependencies and test isolated browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          d=$(mktemp -d /tmp/synthetic-chromium.XXXXXXXX)
+          chmod 755 "$d"
+          cleanup() { if [ -n "${gatepid:-}" ]; then kill "$gatepid" 2>/dev/null || true; wait "$gatepid" 2>/dev/null || true; fi; }
+          trap cleanup EXIT
+          stage=download-node
+          trap 'r=$?; printf "FAIL stage=%s exit=%s\n" "$stage" "$r"; exit "$r"' ERR
+          cd "$d"
+          curl -fsS --max-time 90 https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-x64.tar.xz -o node.tar.xz
+          curl -fsS --max-time 30 https://nodejs.org/dist/v24.19.0/SHASUMS256.txt -o SHASUMS256.txt
+          python3 - <<'PY'
+          import hashlib,re,pathlib
+          rows=[l.split() for l in pathlib.Path('SHASUMS256.txt').read_text().splitlines() if l.endswith('node-v24.19.0-linux-x64.tar.xz')]
+          assert len(rows)==1 and re.fullmatch('[0-9a-f]{64}',rows[0][0])
+          assert hashlib.sha256(pathlib.Path('node.tar.xz').read_bytes()).hexdigest()==rows[0][0]
+          PY
+          tar -xf node.tar.xz
+          node="$d/node-v24.19.0-linux-x64/bin/node"
+          test "$("$node" --version)" = v24.19.0
+          stage=download-playwright
+          curl -fsS --max-time 90 https://registry.npmjs.org/playwright-core/-/playwright-core-1.62.1.tgz -o playwright.tgz
+          python3 - <<'PY'
+          import hashlib,base64,pathlib
+          expected='wPYSwEBJY9GHraISXqyqtx0na0LpO3XEX7jNDhntbex7tzUS7kLnZsOlFruFJB4Hi/rhDMjXGqHewDZ68nYZVw=='
+          assert base64.b64encode(hashlib.sha512(pathlib.Path('playwright.tgz').read_bytes()).digest()).decode()==expected
+          PY
+          tar -xzf playwright.tgz
+          "$node" -e 'const p=require("./package/package.json"); const b=require("./package/browsers.json"); if(p.version!=="1.62.1"||!b.browsers.some(x=>x.name==="chromium"&&x.browserVersion==="151.0.7922.34"))process.exit(1)'
+          stage=install-chromium
+          export PLAYWRIGHT_BROWSERS_PATH="$d/browsers"
+          "$node" package/cli.js install --with-deps chromium
+          chmod -R a+rX "$d/node-v24.19.0-linux-x64" "$d/package" "$d/browsers"
+          echo 'PASS exact Node 24.19.0 and Playwright 1.62.1 Chromium installation'
+          stage=local-gate
+          mkdir -m 700 "$d/forbidden"
+          printf '%s\n' 'fabricated-answer-only' > "$d/forbidden/answer.txt"
+          cat > "$d/gate.py" <<'PY'
+          import socketserver,sys,os
+          from http.server import BaseHTTPRequestHandler
+          class H(BaseHTTPRequestHandler):
+              def log_message(self,*args): pass
+              def do_CONNECT(self):
+                  self.send_response(403); self.end_headers()
+              def do_GET(self):
+                  self.send_response(200 if self.path=='/health' else 403); self.end_headers(); self.wfile.write(b'fake-gate-only')
+          class S(socketserver.UnixStreamServer): pass
+          with S(sys.argv[1], H) as s:
+              os.chmod(sys.argv[1],0o600)
+              s.serve_forever()
+          PY
+          # Entirely fake Unix gateway; it never forwards any traffic.
+          python3 "$d/gate.py" "$d/gate.sock" > "$d/gate.log" 2>&1 & gatepid=$!
+          for n in $(seq 1 50); do [ -S "$d/gate.sock" ] && break; sleep 0.1; done
+          test -S "$d/gate.sock"
+          sudo -n chown 65534:65534 "$d/gate.sock"
+          test "$(stat -c '%u:%a' "$d/gate.sock")" = 65534:600
+          cat > "$d/worker.cjs" <<'JS'
+          const assert = require('node:assert/strict');
+          const fs=require('node:fs'),os=require('node:os'),net=require('node:net'),http=require('node:http');
+          const {chromium}=require('./package');
+          const d=__dirname;
+          const read=p=>fs.readFileSync(p,'utf8');
+          async function main(){
+            assert.equal(process.version,'v24.19.0'); assert.equal(process.getuid(),65534);assert.equal(process.getgid(),65534);
+            const status=read('/proc/self/status'); assert.match(status,/^CapEff:\s+0+$/m);assert.match(status,/^NoNewPrivs:\s+1$/m);
+            assert.notEqual(fs.readlinkSync('/proc/self/ns/net'),process.env.HOST_NS);
+            assert.deepEqual(Object.keys(os.networkInterfaces()),['lo']);
+            assert.throws(()=>read(d+'/forbidden/answer.txt'),e=>e.code==='EACCES');
+            for(const k of ['SYNTHETIC_INPUT','ANTHROPIC_API_KEY','OPENAI_API_KEY','GITHUB_TOKEN'])assert.equal(process.env[k],undefined);
+            const direct=await new Promise(resolve=>{const s=net.connect({host:'192.0.2.1',port:443});s.once('connect',()=>{s.destroy();resolve('connected')});s.once('error',e=>resolve(e.code));s.setTimeout(1000,()=>{s.destroy();resolve('timeout')})});
+            assert.ok(['ENETUNREACH','EHOSTUNREACH','EACCES','EPERM'].includes(direct));
+            const denied=await new Promise((resolve,reject)=>{const r=http.request({socketPath:d+'/gate.sock',method:'CONNECT',path:'outside.invalid:443',signal:AbortSignal.timeout(1000)});r.once('connect',(res,s)=>{s.destroy();resolve(res.statusCode)});r.once('error',reject);r.end()}); assert.equal(denied,403);
+            console.log('PASS unprivileged isolated worker, no direct network, private answer denied, fake Unix gate denies forbidden CONNECT');
+            const site=http.createServer((_q,r)=>{r.setHeader('Content-Type','text/html');r.end('<!doctype html><button id="start">Start sample</button><p id="result" hidden>Fabricated visible result</p><script>document.querySelector("#start").onclick=()=>document.querySelector("#result").hidden=false</script>')});
+            await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
+            let browser;
+            try{
+              browser=await chromium.launch({headless:true,chromiumSandbox:true,timeout:20000,args:['--disable-quic']});
+              assert.equal(browser.version(),'151.0.7922.34');
+              const context=await browser.newContext({serviceWorkers:'block'}); const page=await context.newPage();
+              await page.goto('http://127.0.0.1:'+site.address().port,{timeout:10000});
+              assert.equal(await page.locator('#result').isVisible(),false);await page.locator('#start').click({timeout:5000});
+              await page.locator('#result').waitFor({state:'visible',timeout:5000});assert.equal(await page.locator('#result').innerText(),'Fabricated visible result');
+              const procs=[]; for(const id of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){try{const cmd=read('/proc/'+id+'/cmdline');const st=read('/proc/'+id+'/status');procs.push({id:Number(id),ppid:Number(st.match(/^PPid:\s+(\d+)/m)?.[1]),cmd,st})}catch{}}
+              const children=new Set([process.pid]);let prior=-1;while(prior!==children.size){prior=children.size;for(const p of procs)if(children.has(p.ppid))children.add(p.id)}
+              const browsers=procs.filter(p=>children.has(p.id)&&/(chrome|chromium)/.test(p.cmd));
+              assert.ok(browsers.length>0);assert.ok(browsers.every(p=>!p.cmd.split('\0').includes('--no-sandbox')));
+              const renderers=browsers.filter(p=>p.cmd.split('\0').includes('--type=renderer'));
+              assert.ok(renderers.length>0);
+              for(const p of renderers){assert.match(p.st,/^Seccomp:\s+2$/m);assert.match(p.st,/^NoNewPrivs:\s+1$/m);assert.ok(p.st.match(/^NSpid:\s+(.+)$/m)[1].trim().split(/\s+/).length>=2)}
+              console.log('PASS real Chromium 151.0.7922.34 rendered local fabricated interaction; renderer sandbox seccomp, no-new-privileges, nested PID verified');
+            } finally {await browser?.close();await new Promise(resolve=>site.close(resolve))}
+          }
+          main().catch(e=>{console.error('FAIL isolated browser check:',e?.name||'Error');process.exitCode=1});
+          JS
+          chmod 444 "$d/worker.cjs"
+          mkdir -m 700 "$d/worker-home"; sudo -n chown 65534:65534 "$d/worker-home"
+          stage=isolated-browser
+          host_ns=$(readlink /proc/self/ns/net)
+          sudo -n /usr/bin/unshare --net /bin/bash -c 'set -e; /usr/sbin/ip link set lo up; exec /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --bounding-set=-all /usr/bin/env -i PATH=/usr/bin:/bin HOME="$1/worker-home" PLAYWRIGHT_BROWSERS_PATH="$1/browsers" HOST_NS="$2" "$1/node-v24.19.0-linux-x64/bin/node" "$1/worker.cjs"' _ "$d" "$host_ns"
+          echo 'PASS synthetic compatibility only; no actual source, real credentials, paid calls, cache or artifact upload'
