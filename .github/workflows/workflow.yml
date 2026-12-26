@@ -123,12 +123,46 @@ jobs:
           const {chromium}=require('./package');
           const d=__dirname;
           const read=p=>fs.readFileSync(p,'utf8');
-          const planned=["node-version","worker-uid","worker-gid","worker-capabilities","worker-no-new-privs","worker-network-namespace","worker-loopback-only","answer-denied","secrets-absent","outside-connect-denied","fake-gate-connect-denied","browser-launch","browser-version","context-create","page-create","page-navigation","result-hidden-before","click-executed","result-visible-after","result-text-after","proc-snapshot","browser-descendants-present","browser-no-sandbox-flag-absent","renderer-present","renderer-seccomp","renderer-no-new-privs","renderer-nested-pid","browser-close","site-close"];
+          const planned=["node-version","worker-uid","worker-gid","worker-capabilities","worker-no-new-privs","worker-network-namespace","worker-loopback-only","answer-denied","secrets-absent","outside-connect-denied","fake-gate-connect-denied","browser-launch","browser-version","context-create","page-create","page-navigation","result-hidden-before","click-executed","result-visible-after","result-text-after","proc-snapshot","browser-descendants-present","browser-no-sandbox-flag-absent","cdp-session-create","cdp-process-query","cdp-browser-matches-launch","renderer-present","renderer-proc-read","renderer-pid-binding","renderer-no-sandbox-flag-absent","renderer-inventory-stable","renderer-process-identity-stable","renderer-seccomp","renderer-no-new-privs","renderer-nested-pid","browser-close","site-close"];
           const seen=new Set();
           async function checked(label,fn){
             seen.add(label);
             try{const value=await fn();console.log('DIAG PASS '+label);return value}
             catch{console.log('DIAG FAIL '+label);throw new Error('diagnostic-check-failed')}
+          }
+          function validatedInventory(value,browserDescendants){
+            assert.ok(value&&Array.isArray(value.processInfo));
+            const main=value.processInfo.filter(p=>p.type==='browser');
+            assert.equal(main.length,1);
+            const browserPid=main[0].id;
+            assert.ok(Number.isSafeInteger(browserPid)&&browserPid>1&&browserDescendants.has(browserPid));
+            const ids=value.processInfo.filter(p=>p.type==='renderer').map(p=>p.id);
+            assert.ok(ids.every(id=>Number.isSafeInteger(id)&&id>1&&id!==browserPid&&id!==process.pid));
+            assert.equal(new Set(ids).size,ids.length);
+            return {browserPid,ids:ids.sort((a,b)=>a-b)};
+          }
+          function statStart(pid,raw){
+            const close=raw.lastIndexOf(')');
+            assert.ok(close>0&&raw.startsWith(pid+' ('));
+            const fields=raw.slice(close+1).trim().split(/\s+/);
+            assert.ok(fields.length>19&&/^\d+$/.test(fields[19]));
+            assert.notEqual(fields[0],'Z');
+            return fields[19];
+          }
+          function readRenderer(pid,get=read){
+            const start=statStart(pid,get('/proc/'+pid+'/stat'));
+            const st=get('/proc/'+pid+'/status');
+            const cmd=get('/proc/'+pid+'/cmdline');
+            assert.equal(statStart(pid,get('/proc/'+pid+'/stat')),start);
+            return {pid,start,st,cmd};
+          }
+          function bindRenderer(p){
+            assert.equal(Number(p.st.match(/^Pid:\s+(\d+)$/m)?.[1]),p.pid);
+            assert.equal(Number(p.st.match(/^Tgid:\s+(\d+)$/m)?.[1]),p.pid);
+            const nspid=p.st.match(/^NSpid:\s+(.+)$/m);
+            assert.ok(nspid&&Number(nspid[1].trim().split(/\s+/)[0])===p.pid);
+            assert.match(p.st,/^Name:\s+(?:chrome|chromium)[^\r\n]*$/mi);
+            assert.ok(p.cmd.split('\0')[0]&&/(chrome|chromium)/i.test(p.cmd.split('\0')[0]));
           }
           async function main(){
             await checked('node-version',()=>assert.equal(process.version,'v24.19.0'));
@@ -159,8 +193,23 @@ jobs:
               const children=new Set([process.pid]);let prior=-1;while(prior!==children.size){prior=children.size;for(const p of procs)if(children.has(p.ppid))children.add(p.id)}
               const browsers=procs.filter(p=>children.has(p.id)&&/(chrome|chromium)/.test(p.cmd));
               await checked('browser-descendants-present',()=>assert.ok(browsers.length>0));await checked('browser-no-sandbox-flag-absent',()=>assert.ok(browsers.every(p=>!p.cmd.split('\0').includes('--no-sandbox'))));
-              const renderers=browsers.filter(p=>p.cmd.split('\0').includes('--type=renderer'));
-              await checked('renderer-present',()=>assert.ok(renderers.length>0));
+              // Browser-scoped CDP over the existing Playwright connection only; no new port or worker privileges.
+              const cdp=await checked('cdp-session-create',()=>browser.newBrowserCDPSession());
+              let first,renderers;
+              try{
+                const inventory=await checked('cdp-process-query',()=>cdp.send('SystemInfo.getProcessInfo'));
+                const browserDescendants=new Set(browsers.map(p=>p.id));
+                first=await checked('cdp-browser-matches-launch',()=>validatedInventory(inventory,browserDescendants));
+                await checked('renderer-present',()=>assert.ok(first.ids.length>0));
+                renderers=await checked('renderer-proc-read',()=>first.ids.map(pid=>readRenderer(pid)));
+                await checked('renderer-pid-binding',()=>{for(const p of renderers)bindRenderer(p)});
+                await checked('renderer-no-sandbox-flag-absent',()=>assert.ok(renderers.every(p=>!p.cmd.split('\0').includes('--no-sandbox'))));
+                await checked('renderer-inventory-stable',async()=>{
+                  const second=validatedInventory(await cdp.send('SystemInfo.getProcessInfo'),browserDescendants);
+                  assert.deepEqual(second,first);
+                });
+                await checked('renderer-process-identity-stable',()=>{for(const p of renderers)assert.equal(statStart(p.pid,read('/proc/'+p.pid+'/stat')),p.start)});
+              } finally { await cdp.detach() }
               await checked('renderer-seccomp',()=>{for(const p of renderers)assert.match(p.st,/^Seccomp:\s+2$/m)});
               await checked('renderer-no-new-privs',()=>{for(const p of renderers)assert.match(p.st,/^NoNewPrivs:\s+1$/m)});
               await checked('renderer-nested-pid',()=>{for(const p of renderers)assert.ok(p.st.match(/^NSpid:\s+(.+)$/m)[1].trim().split(/\s+/).length>=2)});
